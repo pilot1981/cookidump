@@ -68,7 +68,7 @@ pip install -r requirements.txt
 
 4. Install the [Google Chrome](https://chrome.google.com) browser, if not already installed
 
-5. Download the [Chrome WebDriver](https://sites.google.com/chromium.org/driver/) and save it on the `cookidump` folder
+5. Download the [Chrome WebDriver](https://sites.google.com/chromium.org/driver/) and save it on the `cookidump` folder: install the same version of Chrome!!!
 
 6. You are ready to dump your recipes
 
