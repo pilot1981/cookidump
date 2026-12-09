@@ -72,48 +72,49 @@ def _safe(fn, default=None):
     except Exception:
         return default
 
-def _jsonld_recipe(soup):
-    """Looks for a schema.org Recipe object embedded in the page (fallback source)"""
-    for tag in soup.select('script[type="application/ld+json"]'):
-        try:
-            data = json.loads(tag.string or '')
-        except Exception:
-            continue
-        items = data if isinstance(data, list) else data.get('@graph', [data]) if isinstance(data, dict) else []
-        for item in items:
-            if isinstance(item, dict) and 'Recipe' in str(item.get('@type', '')):
-                return item
-    return {}
+def _txt(el):
+    """Visible text of an element, with whitespace collapsed"""
+    return re.sub(r'\s+', ' ', el.get_text(' ')).strip()
+
+def _fix_punct(t):
+    """Removes the spaces that get_text(' ') leaves before punctuation"""
+    return re.sub(r'\s+([.,;:!?)])', r'\1', t).replace('( ', '(')
 
 def recipeToJSON(browser, recipeID):
     html = browser.page_source
     soup = BeautifulSoup(html, 'html.parser')
-    ld = _jsonld_recipe(soup)
 
     recipe = {}
     recipe['id'] = recipeID
     recipe['language'] = _safe(lambda: soup.select_one('html').attrs['lang'])
-    recipe['title'] = _safe(lambda: soup.select_one(".recipe-card__title").text.strip()) or ld.get('name')
-    recipe['rating_count'] = _safe(lambda: re.sub(r'\D', '', soup.select_one(".core-rating__label").text, flags=re.IGNORECASE))
-    recipe['rating_score'] = _safe(lambda: soup.select_one(".core-rating__counter").text)
-    recipe['tm-versions'] = _safe(lambda: [v.text.replace('\n','').strip().lower() for v in soup.select(".recipe-card__tm-version core-badge")], [])
-    recipe.update(_safe(lambda: { l.text : l.next_sibling.strip() for l in soup.select("core-feature-icons label span") }, {}))
-    recipe['ingredients'] = _safe(lambda: [re.sub(' +', ' ', li.text).replace('\n','').strip() for li in soup.select("#ingredients li")], [])
-    if not recipe['ingredients'] and ld.get('recipeIngredient'):
-        recipe['ingredients'] = ld['recipeIngredient']
+    recipe['title'] = _safe(lambda: _txt(soup.select_one('h1.recipe-card__name')))
+    recipe['rating_count'] = _safe(lambda: re.sub(r'\D', '', soup.select_one('.core-rating__label').text))
+    recipe['rating_score'] = _safe(lambda: soup.select_one('.core-rating__counter').text.strip())
 
-    def _nutritions():
-        out = {}
-        dl = soup.select(".nutritions dl")[0]
-        for dt, dd in zip(dl.find_all("dt"), dl.find_all("dd")):
-            out[dt.get_text().replace('\n','').strip().lower()] = re.sub(r'\s{2,}', ' ', dd.get_text().replace('\n','').strip().lower())
-        return out
-    recipe['nutritions'] = _safe(_nutritions, {})
+    # prep time / total time / servings
+    params = _safe(lambda: [_txt(x) for x in soup.select('.recipe-card__cook-param')], [])
+    recipe['cook_params'] = params
+    for item in params:
+        low = item.lower()
+        if low.startswith('prep'): recipe['prep_time'] = item
+        elif low.startswith('totale') or low.startswith('total'): recipe['total_time'] = item
+        else: recipe['servings'] = item
 
-    recipe['steps'] = _safe(lambda: [re.sub(' +', ' ', li.text).replace('\n','').strip() for li in soup.select("#preparation-steps li")], [])
-    if not recipe['steps'] and ld.get('recipeInstructions'):
-        recipe['steps'] = [i.get('text', '') if isinstance(i, dict) else str(i) for i in ld['recipeInstructions']]
-    recipe['tags'] = _safe(lambda: [a.text.replace('#','').replace('\n','').strip().lower() for a in soup.select(".core-tags-wrapper__tags-container a")], [])
+    recipe['difficulty'] = _safe(lambda: _txt(soup.select_one('rdp-difficulty p')))
+    recipe['tm-versions'] = _safe(lambda: [_txt(d).lower() for d in soup.select('#devices-and-accessories-section .recipe-device__name')], [])
+
+    def _ingredient(li):
+        name = _safe(lambda: _txt(li.select_one('.recipe-ingredient__name')), '')
+        desc = _safe(lambda: _txt(li.select_one('.recipe-ingredient__description')), '')
+        return (name + (', ' + desc if desc else '')).strip() or _txt(li)
+    recipe['ingredients'] = _safe(lambda: [_ingredient(li) for li in soup.select('#ingredients-section li')], [])
+
+    recipe['nutritions'] = _safe(lambda: {
+        _txt(i.select_one('.rdp-nutritious__name')).lower(): _txt(i.select_one('.rdp-nutritious__value'))
+        for i in soup.select('rdp-nutritious .rdp-nutritious__item')}, {})
+
+    recipe['steps'] = _safe(lambda: [_fix_punct(_txt(li)) for li in soup.select('#preparation-steps-section li')], [])
+    recipe['tags'] = _safe(lambda: [_txt(a).lower() for a in soup.select('.core-tags-wrapper__tags-container a')], [])
 
     return recipe
 
@@ -222,7 +223,9 @@ def run(webdriverfile, outputdir, separate_json):
             except:
                 pass
             # changing the top url
-            _safe(lambda: brw.execute_script("arguments[0].setAttribute(arguments[1], arguments[2]);", brw.find_element(By.CLASS_NAME, 'page-header__home'), 'href', '../../index.html'))
+            # (recipes/ sits one level below index.html, so the link is ../index.html)
+            for home in brw.find_elements(By.CLASS_NAME, 'page-header__home'):
+                _safe(lambda: brw.execute_script("arguments[0].setAttribute(arguments[1], arguments[2]);", home, 'href', '../index.html'))
             # saving recipe image (optional: a missing image must not discard the recipe)
             img_url = None
             for by, sel in ((By.CSS_SELECTOR, '#recipe-card__image-loader img'),
