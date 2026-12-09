@@ -65,25 +65,55 @@ def recipeToFile(browser, filename):
     # saving the page
     with io.open(filename, 'w', encoding='utf-8') as f: f.write(html)
 
+def _safe(fn, default=None):
+    """Runs fn(); returns default if the page structure does not match"""
+    try:
+        return fn()
+    except Exception:
+        return default
+
+def _jsonld_recipe(soup):
+    """Looks for a schema.org Recipe object embedded in the page (fallback source)"""
+    for tag in soup.select('script[type="application/ld+json"]'):
+        try:
+            data = json.loads(tag.string or '')
+        except Exception:
+            continue
+        items = data if isinstance(data, list) else data.get('@graph', [data]) if isinstance(data, dict) else []
+        for item in items:
+            if isinstance(item, dict) and 'Recipe' in str(item.get('@type', '')):
+                return item
+    return {}
+
 def recipeToJSON(browser, recipeID):
     html = browser.page_source
     soup = BeautifulSoup(html, 'html.parser')
+    ld = _jsonld_recipe(soup)
 
     recipe = {}
     recipe['id'] = recipeID
-    recipe['language'] = soup.select_one('html').attrs['lang']
-    recipe['title'] = soup.select_one(".recipe-card__title").text
-    recipe['rating_count'] = re.sub(r'\D', '', soup.select_one(".core-rating__label").text, flags=re.IGNORECASE)
-    recipe['rating_score'] = soup.select_one(".core-rating__counter").text
-    recipe['tm-versions'] = [v.text.replace('\n','').strip().lower() for v in soup.select(".recipe-card__tm-version core-badge")]
-    recipe.update({ l.text : l.next_sibling.strip() for l in soup.select("core-feature-icons label span") })
-    recipe['ingredients'] = [re.sub(' +', ' ', li.text).replace('\n','').strip() for li in soup.select("#ingredients li")]
-    recipe['nutritions'] = {}
-    for item in list(zip(soup.select(".nutritions dl")[0].find_all("dt"), soup.select(".nutritions dl")[0].find_all("dd"))):
-        dt, dl = item
-        recipe['nutritions'].update({ dt.string.replace('\n','').strip().lower(): re.sub(r'\s{2,}', ' ', dl.string.replace('\n','').strip().lower()) })
-    recipe['steps'] = [re.sub(' +', ' ', li.text).replace('\n','').strip() for li in soup.select("#preparation-steps li")]
-    recipe['tags'] = [a.text.replace('#','').replace('\n','').strip().lower() for a in soup.select(".core-tags-wrapper__tags-container a")]
+    recipe['language'] = _safe(lambda: soup.select_one('html').attrs['lang'])
+    recipe['title'] = _safe(lambda: soup.select_one(".recipe-card__title").text.strip()) or ld.get('name')
+    recipe['rating_count'] = _safe(lambda: re.sub(r'\D', '', soup.select_one(".core-rating__label").text, flags=re.IGNORECASE))
+    recipe['rating_score'] = _safe(lambda: soup.select_one(".core-rating__counter").text)
+    recipe['tm-versions'] = _safe(lambda: [v.text.replace('\n','').strip().lower() for v in soup.select(".recipe-card__tm-version core-badge")], [])
+    recipe.update(_safe(lambda: { l.text : l.next_sibling.strip() for l in soup.select("core-feature-icons label span") }, {}))
+    recipe['ingredients'] = _safe(lambda: [re.sub(' +', ' ', li.text).replace('\n','').strip() for li in soup.select("#ingredients li")], [])
+    if not recipe['ingredients'] and ld.get('recipeIngredient'):
+        recipe['ingredients'] = ld['recipeIngredient']
+
+    def _nutritions():
+        out = {}
+        dl = soup.select(".nutritions dl")[0]
+        for dt, dd in zip(dl.find_all("dt"), dl.find_all("dd")):
+            out[dt.get_text().replace('\n','').strip().lower()] = re.sub(r'\s{2,}', ' ', dd.get_text().replace('\n','').strip().lower())
+        return out
+    recipe['nutritions'] = _safe(_nutritions, {})
+
+    recipe['steps'] = _safe(lambda: [re.sub(' +', ' ', li.text).replace('\n','').strip() for li in soup.select("#preparation-steps li")], [])
+    if not recipe['steps'] and ld.get('recipeInstructions'):
+        recipe['steps'] = [i.get('text', '') if isinstance(i, dict) else str(i) for i in ld['recipeInstructions']]
+    recipe['tags'] = _safe(lambda: [a.text.replace('#','').replace('\n','').strip().lower() for a in soup.select(".core-tags-wrapper__tags-container a")], [])
 
     return recipe
 
@@ -110,33 +140,40 @@ def run(webdriverfile, outputdir, separate_json):
     if custom_output_dir : outputdir += '{}/'.format(custom_output_dir)
     # proceeding
     print('[CD] Proceeding with scraping')
-    # removing the name
-    brw.execute_script("var element = arguments[0];element.parentNode.removeChild(element);", brw.find_element(By.TAG_NAME, 'core-user-profile'))
+    # removing the user profile (if present)
+    try:
+        profile = brw.find_element(By.TAG_NAME, 'core-user-profile')
+        brw.execute_script("arguments[0].remove();", profile)
+    except:
+        pass
     # clicking on cookie accept
     try: brw.find_element(By.CLASS_NAME, 'accept-cookie-container').click()
     except: pass
     # showing all recipes
-    elementsToBeFound = int(brw.find_element(By.CLASS_NAME, 'items-start').text.split('\n')[-1].split(' ')[0])
+    # (il contatore totale non e' piu' leggibile: scrolliamo finche' il numero smette di crescere)
     previousElements = 0
+    count = 0
+
     while True:
-        # checking if ended or not
         currentElements = len(brw.find_elements(By.CLASS_NAME, 'link--alt'))
-        if currentElements >= elementsToBeFound: break
-        # scrolling to the end
-        brw.execute_script("window.scrollTo(0, document.body.scrollHeight);")
-        time.sleep(SCROLL_TO)
-        # clicking on the "load more recipes" button
-        try:
-            brw.find_element(By.XPATH, "//button[@data-cy='load-more-button']").click()
-            time.sleep(PAGELOAD_TO)
-        except: pass
-        print('Scrolling [{}/{}]'.format(currentElements, elementsToBeFound))
-        # checking if I can't load more elements
-        count = count + 1 if previousElements == currentElements else 0
-        if count >= MAX_SCROLL_RETRIES: break
+
+        print("[CD] Ricette caricate:", currentElements)
+
+        if currentElements == previousElements:
+            count += 1
+        else:
+            count = 0
+
+        if count >= MAX_SCROLL_RETRIES:
+            break
+
         previousElements = currentElements
 
-    print('Scrolling [{}/{}]'.format(currentElements, elementsToBeFound))
+        brw.execute_script("window.scrollTo(0, document.body.scrollHeight);")
+        time.sleep(SCROLL_TO)
+
+    
+    print('[CD] Scrolling terminato: {} ricette caricate'.format(currentElements))
 
     # saving all recipes urls
     els = brw.find_elements(By.CLASS_NAME, 'link--alt')
@@ -179,34 +216,58 @@ def run(webdriverfile, outputdir, separate_json):
             try: brw.execute_script("var element = arguments[0];element.parentNode.removeChild(element);", brw.find_element(By.TAG_NAME, 'base'))
             except: pass
             # removing the name
-            brw.execute_script("var element = arguments[0];element.parentNode.removeChild(element);", brw.find_element(By.TAG_NAME, 'core-user-profile'))
+            try:
+                profile = brw.find_element(By.TAG_NAME, 'core-user-profile')
+                brw.execute_script("arguments[0].remove();", profile)
+            except:
+                pass
             # changing the top url
-            brw.execute_script("arguments[0].setAttribute(arguments[1], arguments[2]);", brw.find_element(By.CLASS_NAME, 'page-header__home'), 'href', '../../index.html')
-            # saving recipe image
-            img_url = brw.find_element(By.ID, 'recipe-card__image-loader').find_element(By.TAG_NAME, 'img').get_attribute('src')
-            local_img_path = imgToFile(outputdir, recipeID, img_url)
-            # change the image url to local
-            brw.execute_script("arguments[0].setAttribute(arguments[1], arguments[2]);", brw.find_element(By.CLASS_NAME, 'core-tile__image'), 'srcset', '')
-            brw.execute_script("arguments[0].setAttribute(arguments[1], arguments[2]);", brw.find_element(By.CLASS_NAME, 'core-tile__image'), 'src', local_img_path)
+            _safe(lambda: brw.execute_script("arguments[0].setAttribute(arguments[1], arguments[2]);", brw.find_element(By.CLASS_NAME, 'page-header__home'), 'href', '../../index.html'))
+            # saving recipe image (optional: a missing image must not discard the recipe)
+            img_url = None
+            for by, sel in ((By.CSS_SELECTOR, '#recipe-card__image-loader img'),
+                            (By.CSS_SELECTOR, '.recipe-card__image img'),
+                            (By.CSS_SELECTOR, 'meta[property="og:image"]')):
+                try:
+                    el = brw.find_element(by, sel)
+                    img_url = el.get_attribute('content') if sel.startswith('meta') else el.get_attribute('src')
+                    if img_url: break
+                except Exception:
+                    continue
+            if img_url:
+                try:
+                    local_img_path = imgToFile(outputdir, recipeID, img_url)
+                    # change the image url to local
+                    tile = brw.find_element(By.CLASS_NAME, 'core-tile__image')
+                    brw.execute_script("arguments[0].setAttribute(arguments[1], arguments[2]);", tile, 'srcset', '')
+                    brw.execute_script("arguments[0].setAttribute(arguments[1], arguments[2]);", tile, 'src', local_img_path)
+                except Exception as e:
+                    print('[CD] Immagine non salvata per {}: {}'.format(recipeID, e))
+            else:
+                print('[CD] Nessuna immagine trovata per {}'.format(recipeID))
+            # extracting JSON info (before scripts are removed)
+            recipe = recipeToJSON(brw, recipeID)
+            # removing scripts so the saved page does not re-render / redirect when opened offline
+            for sc in brw.find_elements(By.TAG_NAME, 'script'):
+                _safe(lambda: brw.execute_script("arguments[0].parentNode.removeChild(arguments[0]);", sc))
             # saving the file
             recipeToFile(brw, '{}recipes/{}.html'.format(outputdir, recipeID))
-            # extracting JSON info
-            recipe = recipeToJSON(brw, recipeID)
             # saving JSON file, if needed
             if separate_json:
                 print('[CD] Writing recipe to JSON file')
-                with open('{}recipes/{}.json'.format(outputdir, recipeID), 'w') as outfile: json.dump(recipe, outfile)
+                with open('{}recipes/{}.json'.format(outputdir, recipeID), 'w', encoding='utf-8') as outfile: json.dump(recipe, outfile, ensure_ascii=False)
             else:
                 recipeData.append(recipe)
             # printing information
             c += 1
             if c % 10 == 0: print('Dumped recipes: {}/{}'.format(c, len(recipesURLs)))
-        except: pass
+        except Exception as e:
+            print('[CD] Errore su {}: {}'.format(recipeURL, str(e).split('\n')[0]))
 
     # save JSON file, if needed
     if not separate_json:
         print('[CD] Writing recipes to JSON file')
-        with open('{}data.json'.format(outputdir), 'w') as outfile: json.dump(recipeData, outfile)
+        with open('{}data.json'.format(outputdir), 'w', encoding='utf-8') as outfile: json.dump(recipeData, outfile, ensure_ascii=False)
 
     # logging out
     logoutURL = 'https://cookidoo.{}/profile/logout'.format(locale)
