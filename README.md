@@ -68,7 +68,7 @@ pip install -r requirements.txt
 
 4. Install the [Google Chrome](https://chrome.google.com) browser, if not already installed
 
-5. Download the [Chrome WebDriver](https://sites.google.com/chromium.org/driver/) and save it on the `cookidump` folder: install the same version of Chrome!!!
+5. Download the [Chrome WebDriver](https://sites.google.com/chromium.org/driver/) and save it on the `cookidump` folder: install chromedriver.exe the same version of Chrome!!!
 
 6. You are ready to dump your recipes
 
@@ -79,6 +79,9 @@ Simply run the following command to start the program. The program is interactiv
 ```
 python cookidump.py [--separate-json] <webdriverfile> <outputdir>
 ```
+example: python.exe .\cookidump.py .\chromedriver.exe .\test\
+
+and then answer to questions in the cli, chromedriver open browser, follow instruction of login and interact in the cli answering to all questions arrive!
 
 where:
 * `webdriverfile` identifies the path to the downloaded [Chrome WebDriver](https://sites.google.com/chromium.org/driver/) (for instance, `chromedriver.exe` for Windows hosts, `./chromedriver` for Linux and macOS hosts)
