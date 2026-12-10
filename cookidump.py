@@ -24,6 +24,7 @@ from selenium.webdriver.common.action_chains import ActionChains
 
 PAGELOAD_TO = 3
 SCROLL_TO = 1
+DOWNLOAD_DELAY = 3  # extra seconds of pause between one recipe page and the next (to avoid account blocks)
 MAX_SCROLL_RETRIES = 5
 
 def startBrowser(chrome_driver_path):
@@ -118,7 +119,7 @@ def recipeToJSON(browser, recipeID):
 
     return recipe
 
-def run(webdriverfile, outputdir, separate_json):
+def run(webdriverfile, outputdir, separate_json, max_recipes=None):
     """Scraps all recipes and stores them in html"""
     print('[CD] Welcome to cookidump, starting things off...')
     # fixing the outputdir parameter, if needed
@@ -150,30 +151,40 @@ def run(webdriverfile, outputdir, separate_json):
     # clicking on cookie accept
     try: brw.find_element(By.CLASS_NAME, 'accept-cookie-container').click()
     except: pass
-    # showing all recipes
-    # (il contatore totale non e' piu' leggibile: scrolliamo finche' il numero smette di crescere)
+    # showing all recipes: the search page loads them in batches through a "Carica altre" button
+    total = _safe(lambda: int(re.sub(r'\D', '', brw.find_element(By.CSS_SELECTOR, '#button-context-recipes span').text)))
+    if total: print('[CD] Ricette trovate dalla ricerca: {}'.format(total))
+    target = min(total, max_recipes) if (total and max_recipes) else (max_recipes or total)
+
+    def countTiles():
+        return len([e for e in brw.find_elements(By.CLASS_NAME, 'link--alt')
+                    if '/recipes/recipe/' in (e.get_attribute('href') or '')])
+
     previousElements = 0
     count = 0
-
     while True:
-        currentElements = len(brw.find_elements(By.CLASS_NAME, 'link--alt'))
-
-        print("[CD] Ricette caricate:", currentElements)
-
-        if currentElements == previousElements:
-            count += 1
-        else:
-            count = 0
-
-        if count >= MAX_SCROLL_RETRIES:
+        currentElements = countTiles()
+        print("[CD] Ricette caricate: {}{}".format(currentElements, '/{}'.format(target) if target else ''))
+        if target and currentElements >= target:
             break
 
+        if currentElements == previousElements: count += 1
+        else: count = 0
+        if count >= MAX_SCROLL_RETRIES:
+            break
         previousElements = currentElements
 
-        brw.execute_script("window.scrollTo(0, document.body.scrollHeight);")
+        buttons = brw.find_elements(By.CSS_SELECTOR, '[data-cy="load-more-button"]')
+        if buttons:
+            try:
+                brw.execute_script("arguments[0].scrollIntoView({block: 'center'});", buttons[0])
+                brw.execute_script("arguments[0].click();", buttons[0])
+            except Exception:
+                pass
+        else:
+            brw.execute_script("window.scrollTo(0, document.body.scrollHeight);")
         time.sleep(SCROLL_TO)
 
-    
     print('[CD] Scrolling terminato: {} ricette caricate'.format(currentElements))
 
     # saving all recipes urls
@@ -198,7 +209,8 @@ def run(webdriverfile, outputdir, separate_json):
     listToFile(brw, outputdir)
 
     # filter recipe Url list because it contains terms-of-use, privacy, disclaimer links too
-    recipesURLs = [l for l in recipesURLs if 'recipe' in l]
+    recipesURLs = [l for l in recipesURLs if '/recipes/recipe/' in l]
+    if max_recipes: recipesURLs = recipesURLs[:max_recipes]
 
     # getting all recipes
     print("Getting all recipes...")
@@ -228,11 +240,9 @@ def run(webdriverfile, outputdir, separate_json):
                 _safe(lambda: brw.execute_script("arguments[0].setAttribute(arguments[1], arguments[2]);", home, 'href', '../index.html'))
             # saving recipe image (optional: a missing image must not discard the recipe)
             img_url = None
-            for by, sel in ((By.CSS_SELECTOR, '#recipe-card__image-loader img'),
-                            (By.CSS_SELECTOR, '.recipe-card__image img'),
-                            (By.CSS_SELECTOR, 'meta[property="og:image"]')):
+            for sel in ('img.recipe-card__image', '.recipe-card__image-wrapper img', 'meta[property="og:image"]'):
                 try:
-                    el = brw.find_element(by, sel)
+                    el = brw.find_element(By.CSS_SELECTOR, sel)
                     img_url = el.get_attribute('content') if sel.startswith('meta') else el.get_attribute('src')
                     if img_url: break
                 except Exception:
@@ -240,12 +250,11 @@ def run(webdriverfile, outputdir, separate_json):
             if img_url:
                 try:
                     local_img_path = imgToFile(outputdir, recipeID, img_url)
-                    # change the image url to local
-                    tile = brw.find_element(By.CLASS_NAME, 'core-tile__image')
-                    brw.execute_script("arguments[0].setAttribute(arguments[1], arguments[2]);", tile, 'srcset', '')
-                    brw.execute_script("arguments[0].setAttribute(arguments[1], arguments[2]);", tile, 'src', local_img_path)
+                    # point the main recipe image to the local copy (recipes/ -> ../images/)
+                    for main_img in brw.find_elements(By.CSS_SELECTOR, 'img.recipe-card__image'):
+                        brw.execute_script("arguments[0].setAttribute('srcset', ''); arguments[0].setAttribute('src', arguments[1]);", main_img, local_img_path)
                 except Exception as e:
-                    print('[CD] Immagine non salvata per {}: {}'.format(recipeID, e))
+                    print('[CD] Immagine non salvata per {}: {}'.format(recipeID, str(e).split('\n')[0]))
             else:
                 print('[CD] Nessuna immagine trovata per {}'.format(recipeID))
             # extracting JSON info (before scripts are removed)
@@ -266,6 +275,8 @@ def run(webdriverfile, outputdir, separate_json):
             if c % 10 == 0: print('Dumped recipes: {}/{}'.format(c, len(recipesURLs)))
         except Exception as e:
             print('[CD] Errore su {}: {}'.format(recipeURL, str(e).split('\n')[0]))
+        # pause before the next recipe page (also after an error)
+        time.sleep(DOWNLOAD_DELAY)
 
     # save JSON file, if needed
     if not separate_json:
@@ -286,5 +297,6 @@ if  __name__ =='__main__':
     parser.add_argument('webdriverfile', type=str, help='the path to the Chrome WebDriver file')
     parser.add_argument('outputdir', type=str, help='the output directory')
     parser.add_argument('-s', '--separate-json', action='store_true', help='Create a separate JSON file for each recipe; otherwise, a single data file will be generated')
+    parser.add_argument('-m', '--max', type=int, default=None, help='Download at most this many recipes (useful for tests)')
     args = parser.parse_args()
-    run(args.webdriverfile, args.outputdir, args.separate_json)
+    run(args.webdriverfile, args.outputdir, args.separate_json, args.max)
