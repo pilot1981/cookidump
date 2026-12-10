@@ -10,11 +10,13 @@ import re
 import time
 import json
 import pathlib
+import unicodedata
 import argparse
 import platform
 from bs4 import BeautifulSoup
 from selenium import webdriver
-from urllib.parse import urlparse
+from html import escape
+from urllib.parse import urlparse, urlunparse, parse_qs, urlencode
 from urllib.request import urlretrieve
 from selenium.webdriver.common.by import By
 from selenium.webdriver.common.keys import Keys
@@ -26,28 +28,57 @@ PAGELOAD_TO = 3
 SCROLL_TO = 1
 DOWNLOAD_DELAY = 3  # extra seconds of pause between one recipe page and the next (to avoid account blocks)
 MAX_SCROLL_RETRIES = 5
+SEARCH_LIMIT = 1000        # Cookidoo shows at most 1000 results for a single search
+MAX_CONSECUTIVE_ERRORS = 5 # stop if this many recipes in a row fail (expired session / block)
+MAX_RESTARTS = 20          # how many times the browser may be restarted automatically after a crash
+PROFILE_DIR = 'chrome_profile_cookidump'  # separate Chrome profile: keeps the login across browser restarts
 
-def startBrowser(chrome_driver_path):
+def startBrowser(chrome_driver_path, profile_dir=None):
     """Starts browser with predefined parameters"""
     chrome_options = Options()
     if "GOOGLE_CHROME_PATH" in os.environ:
         chrome_options.binary_location = os.getenv('GOOGLE_CHROME_PATH')
+    if profile_dir:
+        chrome_options.add_argument('--user-data-dir={}'.format(os.path.abspath(profile_dir)))
     #chrome_options.add_argument('--headless')
     chrome_service = Service(chrome_driver_path)
     driver = webdriver.Chrome(service=chrome_service, options=chrome_options)
+    driver.set_page_load_timeout(90)
     return driver
 
-def listToFile(browser, baseDir):
-    """Gets html from search list and saves in html file"""
-    filename = '{}index.html'.format(baseDir)
-    # creating directories, if needed
-    path = pathlib.Path(filename)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    # getting web page source
-    #html = browser.page_source
-    html = browser.execute_script("return document.documentElement.outerHTML")
-    # saving the page
-    with io.open(filename, 'w', encoding='utf-8') as f: f.write(html)
+def keepAwake(on):
+    """On Windows, stops the PC from going to sleep while the script is running"""
+    if platform.system() == 'Windows':
+        try:
+            import ctypes
+            ctypes.windll.kernel32.SetThreadExecutionState(0x80000001 if on else 0x80000000)
+        except Exception:
+            pass
+
+SESSION_ERRORS = ('invalid session id', 'read timed out', 'no such window', 'chrome not reachable',
+                  'disconnected', 'target window already closed', 'session deleted', 'max retries exceeded',
+                  'connection refused', 'timed out receiving', 'tab crashed', 'unable to receive message')
+
+def isSessionError(e):
+    """True if the error means the browser died or hung (not a problem of one single recipe)"""
+    msg = str(e).lower()
+    return any(k in msg for k in SESSION_ERRORS)
+
+def isLoggedIn(brw):
+    return bool(_safe(lambda: brw.execute_script(
+        "var e = document.querySelector('.page-header__home.authenticated-only'); return !!(e && e.offsetParent !== null);"), False))
+
+def restartBrowser(old, webdriverfile, locale):
+    """Closes the dead browser and opens a new one (same profile, so the login is usually kept)"""
+    _safe(lambda: old.quit())
+    time.sleep(5)
+    brw = startBrowser(webdriverfile, PROFILE_DIR)
+    brw.get('https://cookidoo.{}/'.format(locale))
+    time.sleep(PAGELOAD_TO + 2)
+    _safe(lambda: brw.find_element(By.CLASS_NAME, 'accept-cookie-container').click())
+    if not isLoggedIn(brw):
+        input('[CD] Il browser e\' stato riavviato. Fai il login nella nuova finestra e premi INVIO per continuare: ')
+    return brw
 
 def imgToFile(outputdir, recipeID, img_url):
     img_path = '{}images/{}.jpg'.format(outputdir, recipeID)
@@ -119,17 +150,235 @@ def recipeToJSON(browser, recipeID):
 
     return recipe
 
-def run(webdriverfile, outputdir, separate_json, max_recipes=None):
+CATEGORY_RE = re.compile(r'VrkNavCategory-[A-Za-z]+-\d+')
+
+def setQueryParam(url, **params):
+    """Returns url with the given query parameters replaced (None removes them)"""
+    parts = urlparse(url)
+    q = parse_qs(parts.query, keep_blank_values=True)
+    for k, v in params.items():
+        if v is None: q.pop(k, None)
+        else: q[k] = [v]
+    return urlunparse(parts._replace(query=urlencode(q, doseq=True, safe=',')))
+
+def readTotal(brw, wait=12):
+    """Number of results shown by the search page (waits for it to appear)"""
+    end = time.time() + wait
+    while time.time() < end:
+        val = _safe(lambda: int(re.sub(r'\D', '', brw.find_element(By.CSS_SELECTOR, '#button-context-recipes span').text)))
+        if val is not None: return val
+        time.sleep(1)
+    return None
+
+def collectRecipeURLs(brw):
+    """All recipe links currently present in the search page (one browser call)"""
+    return brw.execute_script(
+        "return Array.from(document.querySelectorAll('.link--alt')).map(a => a.href).filter(h => h.includes('/recipes/recipe/'));")
+
+def loadAllTiles(brw, target):
+    """Clicks 'Carica altre' until `target` recipes are loaded (or nothing new appears)"""
+    previous, count = 0, 0
+    while True:
+        current = len(collectRecipeURLs(brw))
+        print('[CD]   ricette caricate: {}/{}'.format(current, target))
+        if current >= target: break
+        count = count + 1 if current == previous else 0
+        if count >= MAX_SCROLL_RETRIES: break
+        previous = current
+        buttons = brw.find_elements(By.CSS_SELECTOR, '[data-cy="load-more-button"]')
+        if buttons:
+            _safe(lambda: brw.execute_script("arguments[0].scrollIntoView({block: 'center'}); arguments[0].click();", buttons[0]))
+        else:
+            brw.execute_script("window.scrollTo(0, document.body.scrollHeight);")
+        time.sleep(SCROLL_TO)
+    return collectRecipeURLs(brw)
+
+def discoverCategories(brw):
+    """Finds the category ids of the search page (reads them from the page, opening the Category filter)"""
+    ids = set(CATEGORY_RE.findall(brw.page_source))
+    try:
+        btn = brw.find_element(By.CSS_SELECTOR, '[data-cy="button-open-filter-group"][data-cy-group="category"]')
+        brw.execute_script("arguments[0].click();", btn)
+        time.sleep(2)
+        ids |= set(CATEGORY_RE.findall(brw.page_source))
+    except Exception:
+        pass
+    if ids:
+        return sorted(ids)
+    print('[CD] Categorie non trovate nella pagina: provo gli id standard VrkNavCategory-RPF-001..030')
+    return ['VrkNavCategory-RPF-{:03d}'.format(i) for i in range(1, 31)]
+
+def _norm(t):
+    """Lowercase, accent-free version of a title (to check alphabetical order)"""
+    return ''.join(c for c in unicodedata.normalize('NFD', t.lower()) if unicodedata.category(c) != 'Mn')
+
+def tileTitles(brw, n=60):
+    """Titles of the first n recipe tiles in the page"""
+    return brw.execute_script(
+        "return Array.from(document.querySelectorAll('core-tile .core-tile__description-text')).map(e => e.textContent.trim()).filter(Boolean).slice(0, arguments[0]);", n)
+
+def looksAlphabetical(titles):
+    """True if the titles are (mostly) in alphabetical order"""
+    t = [_norm(x) for x in titles]
+    if len(t) < 10: return False
+    ok = sum(1 for a, b in zip(t, t[1:]) if a <= b)
+    return ok / (len(t) - 1) >= 0.85
+
+def discoverSort(brw, url, forced_param=None):
+    """Finds out how the sort order is written in the search URL.
+    A single search shows only 1000 results, but every sort order shows a different 1000:
+    the union of several orders can cover bigger categories. Returns (param_name, [sort values])"""
+    values = _safe(lambda: brw.execute_script(
+        "return Array.from(document.querySelectorAll('input[name=sort-by]')).map(i => i.value);"), []) or []
+    values = [v for v in values if v and v != 'relevance']
+    param = forced_param
+    if not param and values:
+        probe = 'title' if 'title' in values else values[0]
+        before = parse_qs(urlparse(brw.current_url).query)
+        try:
+            brw.execute_script("var r = document.querySelector('input[name=sort-by][value=' + arguments[0] + ']'); r.click();", probe)
+            time.sleep(3)
+            after = parse_qs(urlparse(brw.current_url).query)
+            for k, v in after.items():
+                if before.get(k) != v and probe in v:
+                    param = k
+                    break
+        except Exception:
+            pass
+    if param and 'title' in values:
+        # check that the parameter really sorts the results
+        brw.get(setQueryParam(url, **{param: 'title', 'page': None}))
+        time.sleep(PAGELOAD_TO)
+        if not looksAlphabetical(_safe(lambda: tileTitles(brw), [])):
+            print('[CD] Il parametro di ordinamento "{}" non sembra funzionare'.format(param))
+            param = None
+    if param:
+        print('[CD] Ordinamento rilevato: ?{}=...  valori: {}'.format(param, ', '.join(values)))
+    else:
+        print('[CD] Non riesco a capire come funziona l\'ordinamento: le categorie sopra le {} ricette resteranno incomplete'.format(SEARCH_LIMIT))
+    return param, values
+
+def completeWithSorts(brw, url, urls, total, sort):
+    """Adds the recipes that a single search cannot reach, repeating it with other sort orders"""
+    param, values = sort
+    found = list(dict.fromkeys(urls))
+    if not param: return found
+    for v in values:
+        if len(found) >= total: break
+        print('[CD]   ordinamento "{}": ho {}/{} ricette, cerco le mancanti'.format(v, len(found), total))
+        brw.get(setQueryParam(url, **{param: v, 'page': None}))
+        time.sleep(PAGELOAD_TO)
+        more = loadAllTiles(brw, min(total, SEARCH_LIMIT))
+        known = set(found)
+        found += [u for u in dict.fromkeys(more) if u not in known]
+    return found
+
+def fetchCategory(brw, cat, url, sort_info, sort_param):
+    """Opens one search and returns (declared total, recipe urls, sort_info)"""
+    if cat:
+        brw.get(url)
+        time.sleep(PAGELOAD_TO)
+    total = readTotal(brw)
+    if not total:
+        return None, [], sort_info
+    label = cat or 'ricerca'
+    print('[CD] {}: {} ricette trovate{}'.format(label, total, ' (una ricerca ne mostra solo {}: uso piu\' ordinamenti)'.format(SEARCH_LIMIT) if total > SEARCH_LIMIT else ''))
+    urls = loadAllTiles(brw, min(total, SEARCH_LIMIT))
+    if total > SEARCH_LIMIT:
+        if sort_info is None:
+            sort_info = discoverSort(brw, url, sort_param)
+        urls = completeWithSorts(brw, url, urls, total, sort_info)
+    return total, urls, sort_info
+
+def downloadRecipe(brw, recipeURL, outputdir):
+    """Opens a recipe page, saves html + image + json, returns the recipe dict"""
+    recipeID = urlparse(recipeURL).path.rstrip('/').split('/')[-1]
+    brw.get(recipeURL)
+    time.sleep(PAGELOAD_TO)
+    if 'login' in brw.current_url.lower():
+        raise RuntimeError('sessione scaduta: effettua di nuovo il login')
+    # removing the base href header
+    _safe(lambda: brw.execute_script("var element = arguments[0];element.parentNode.removeChild(element);", brw.find_element(By.TAG_NAME, 'base')))
+    # removing the name
+    _safe(lambda: brw.execute_script("arguments[0].remove();", brw.find_element(By.TAG_NAME, 'core-user-profile')))
+    # changing the top url (recipes/ sits one level below index.html, so the link is ../index.html)
+    for home in brw.find_elements(By.CLASS_NAME, 'page-header__home'):
+        _safe(lambda: brw.execute_script("arguments[0].setAttribute(arguments[1], arguments[2]);", home, 'href', '../index.html'))
+    # saving recipe image (optional: a missing image must not discard the recipe)
+    img_url = None
+    for sel in ('img.recipe-card__image', '.recipe-card__image-wrapper img', 'meta[property="og:image"]'):
+        try:
+            el = brw.find_element(By.CSS_SELECTOR, sel)
+            img_url = el.get_attribute('content') if sel.startswith('meta') else el.get_attribute('src')
+            if img_url: break
+        except Exception:
+            continue
+    if img_url:
+        try:
+            local_img_path = imgToFile(outputdir, recipeID, img_url)
+            for main_img in brw.find_elements(By.CSS_SELECTOR, 'img.recipe-card__image'):
+                brw.execute_script("arguments[0].setAttribute('srcset', ''); arguments[0].setAttribute('src', arguments[1]);", main_img, local_img_path)
+        except Exception as e:
+            print('[CD] Immagine non salvata per {}: {}'.format(recipeID, str(e).split('\n')[0]))
+    else:
+        print('[CD] Nessuna immagine trovata per {}'.format(recipeID))
+    # extracting JSON info (before scripts are removed)
+    recipe = recipeToJSON(brw, recipeID)
+    # removing scripts so the saved page does not re-render / redirect when opened offline
+    for sc in brw.find_elements(By.TAG_NAME, 'script'):
+        _safe(lambda: brw.execute_script("arguments[0].parentNode.removeChild(arguments[0]);", sc))
+    # saving the html first, the json last: the json marks the recipe as completed (used to resume)
+    recipeToFile(brw, '{}recipes/{}.html'.format(outputdir, recipeID))
+    with open('{}recipes/{}.json'.format(outputdir, recipeID), 'w', encoding='utf-8') as outfile:
+        json.dump(recipe, outfile, ensure_ascii=False)
+    return recipe
+
+def loadSavedRecipes(outputdir):
+    """Reads back all the recipe json files already saved"""
+    recipes = []
+    for f in sorted(pathlib.Path('{}recipes'.format(outputdir)).glob('*.json')):
+        try:
+            recipes.append(json.loads(f.read_text(encoding='utf-8')))
+        except Exception:
+            pass
+    return recipes
+
+def buildIndex(outputdir, recipes):
+    """Writes index.html: a searchable list of every recipe saved so far"""
+    rows = []
+    for r in sorted(recipes, key=lambda x: (x.get('title') or '').lower()):
+        rid = r['id']
+        has_img = pathlib.Path('{}images/{}.jpg'.format(outputdir, rid)).exists()
+        meta = ' · '.join(x for x in (r.get('total_time'), r.get('servings'), r.get('difficulty')) if x)
+        rows.append('<li data-t="{t}"><a href="recipes/{i}.html">{img}<span><b>{title}</b><small>{meta}</small></span></a></li>'.format(
+            t=escape((r.get('title') or '').lower()), i=escape(rid),
+            img='<img loading="lazy" src="images/{}.jpg" alt="">'.format(escape(rid)) if has_img else '<i></i>',
+            title=escape(r.get('title') or rid), meta=escape(meta)))
+    page = """<!DOCTYPE html><html lang="it"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Ricette Cookidoo ({n})</title>
+<style>body{{font-family:system-ui,sans-serif;max-width:900px;margin:0 auto;padding:1rem}}
+input{{width:100%;padding:.7rem;font-size:1rem;margin:.5rem 0 1rem;box-sizing:border-box}}
+ul{{list-style:none;padding:0;margin:0}}li a{{display:flex;gap:.8rem;align-items:center;padding:.4rem;border-bottom:1px solid #8884;color:inherit;text-decoration:none}}
+li img,li i{{width:64px;height:64px;object-fit:cover;border-radius:6px;flex:none;background:#8883}}
+li span{{display:flex;flex-direction:column}}small{{opacity:.7}}</style></head><body>
+<h1>Ricette Cookidoo ({n})</h1><input id="q" type="search" placeholder="Cerca una ricetta..."><ul id="l">{rows}</ul>
+<script>document.getElementById('q').addEventListener('input',function(e){{var v=e.target.value.toLowerCase();document.querySelectorAll('#l li').forEach(function(li){{li.style.display=li.dataset.t.indexOf(v)>-1?'':'none'}})}})</script>
+</body></html>""".format(n=len(rows), rows='\n'.join(rows))
+    with io.open('{}index.html'.format(outputdir), 'w', encoding='utf-8') as f: f.write(page)
+
+def run(webdriverfile, outputdir, separate_json, max_recipes=None, single=False, sort_param=None):
     """Scraps all recipes and stores them in html"""
     print('[CD] Welcome to cookidump, starting things off...')
     # fixing the outputdir parameter, if needed
     if outputdir[-1:][0] != '/': outputdir += '/'
     locale = str(input('[CD] Complete the website domain: https://cookidoo.'))
     baseURL = 'https://cookidoo.{}/'.format(locale)
-    brw = startBrowser(webdriverfile)
+    brw = startBrowser(webdriverfile, PROFILE_DIR)
     # opening the home page
     brw.get(baseURL)
     time.sleep(PAGELOAD_TO)
+    if isLoggedIn(brw):
+        print('[CD] Login gia\' attivo (profilo del browser salvato)')
     reply = input('[CD] Please login to your account and then enter y to continue: ')
     # recipes base url
     rbURL = 'https://cookidoo.{}/search/'.format(locale)
@@ -137,166 +386,134 @@ def run(webdriverfile, outputdir, separate_json, max_recipes=None):
     time.sleep(PAGELOAD_TO)
     # possible filters done here
     reply = input('[CD] Set your filters, if any, and then enter y to continue: ')
+    searchURL = brw.current_url
     # asking for additional details for output organization
     custom_output_dir = input("[CD] enter the directory name to store the results (ex. vegeratian): ")
     if custom_output_dir : outputdir += '{}/'.format(custom_output_dir)
-    # proceeding
+    pathlib.Path(outputdir).mkdir(parents=True, exist_ok=True)
+    print('[CD] Cartella di output: {}'.format(os.path.abspath(outputdir)))
     print('[CD] Proceeding with scraping')
-    # removing the user profile (if present)
+    keepAwake(True)
+    # cookie banner
+    _safe(lambda: brw.find_element(By.CLASS_NAME, 'accept-cookie-container').click())
+
+    # one search per category: a single search shows at most 1000 results
+    user_categories = parse_qs(urlparse(searchURL).query).get('categories')
+    if single or user_categories:
+        searches = [(None, searchURL)]
+        print('[CD] Ricerca unica (limite di {} risultati)'.format(SEARCH_LIMIT))
+    else:
+        cats = discoverCategories(brw)
+        print('[CD] Categorie da scaricare: {}'.format(len(cats)))
+        searches = [(c, setQueryParam(searchURL, categories=c, page=None)) for c in cats]
+
+    seen = set()
+    done = skipped = errors = restarts = 0
+    consecutive_errors = 0
+    incomplete = []
+    sort_info = None
+    stop = False
     try:
-        profile = brw.find_element(By.TAG_NAME, 'core-user-profile')
-        brw.execute_script("arguments[0].remove();", profile)
-    except:
-        pass
-    # clicking on cookie accept
-    try: brw.find_element(By.CLASS_NAME, 'accept-cookie-container').click()
-    except: pass
-    # showing all recipes: the search page loads them in batches through a "Carica altre" button
-    total = _safe(lambda: int(re.sub(r'\D', '', brw.find_element(By.CSS_SELECTOR, '#button-context-recipes span').text)))
-    if total: print('[CD] Ricette trovate dalla ricerca: {}'.format(total))
-    target = min(total, max_recipes) if (total and max_recipes) else (max_recipes or total)
+        for cat, url in searches:
+            if stop: break
+            label = cat or 'ricerca'
 
-    def countTiles():
-        return len([e for e in brw.find_elements(By.CLASS_NAME, 'link--alt')
-                    if '/recipes/recipe/' in (e.get_attribute('href') or '')])
-
-    previousElements = 0
-    count = 0
-    while True:
-        currentElements = countTiles()
-        print("[CD] Ricette caricate: {}{}".format(currentElements, '/{}'.format(target) if target else ''))
-        if target and currentElements >= target:
-            break
-
-        if currentElements == previousElements: count += 1
-        else: count = 0
-        if count >= MAX_SCROLL_RETRIES:
-            break
-        previousElements = currentElements
-
-        buttons = brw.find_elements(By.CSS_SELECTOR, '[data-cy="load-more-button"]')
-        if buttons:
-            try:
-                brw.execute_script("arguments[0].scrollIntoView({block: 'center'});", buttons[0])
-                brw.execute_script("arguments[0].click();", buttons[0])
-            except Exception:
-                pass
-        else:
-            brw.execute_script("window.scrollTo(0, document.body.scrollHeight);")
-        time.sleep(SCROLL_TO)
-
-    print('[CD] Scrolling terminato: {} ricette caricate'.format(currentElements))
-
-    # saving all recipes urls
-    els = brw.find_elements(By.CLASS_NAME, 'link--alt')
-    recipesURLs = []
-    for el in els:
-        recipeURL = el.get_attribute('href')
-        recipesURLs.append(recipeURL)
-        recipeID = recipeURL.split('/')[-1:][0]
-        brw.execute_script("arguments[0].setAttribute(arguments[1], arguments[2]);", el, 'href', './recipes/{}.html'.format(recipeID))
-
-    # removing search bar
-    try: brw.execute_script("var element = arguments[0];element.parentNode.removeChild(element);", brw.find_element(By.TAG_NAME, 'core-search-bar'))
-    except: pass
-
-    # removing scripts
-    for s in brw.find_elements(By.TAG_NAME, 'script'):
-        try: brw.execute_script("var element = arguments[0];element.parentNode.removeChild(element);", s)
-        except: pass
-
-    # saving the list to file
-    listToFile(brw, outputdir)
-
-    # filter recipe Url list because it contains terms-of-use, privacy, disclaimer links too
-    recipesURLs = [l for l in recipesURLs if '/recipes/recipe/' in l]
-    if max_recipes: recipesURLs = recipesURLs[:max_recipes]
-
-    # getting all recipes
-    print("Getting all recipes...")
-    c = 0
-    recipeData = []
-    for recipeURL in recipesURLs:
-        try:
-            # building urls
-            u = str(urlparse(recipeURL).path)
-            if u[0] == '/': u = '.'+u
-            recipeID = u.split('/')[-1:][0]
-            # opening recipe url
-            brw.get(recipeURL)
-            time.sleep(PAGELOAD_TO)
-            # removing the base href header
-            try: brw.execute_script("var element = arguments[0];element.parentNode.removeChild(element);", brw.find_element(By.TAG_NAME, 'base'))
-            except: pass
-            # removing the name
-            try:
-                profile = brw.find_element(By.TAG_NAME, 'core-user-profile')
-                brw.execute_script("arguments[0].remove();", profile)
-            except:
-                pass
-            # changing the top url
-            # (recipes/ sits one level below index.html, so the link is ../index.html)
-            for home in brw.find_elements(By.CLASS_NAME, 'page-header__home'):
-                _safe(lambda: brw.execute_script("arguments[0].setAttribute(arguments[1], arguments[2]);", home, 'href', '../index.html'))
-            # saving recipe image (optional: a missing image must not discard the recipe)
-            img_url = None
-            for sel in ('img.recipe-card__image', '.recipe-card__image-wrapper img', 'meta[property="og:image"]'):
+            # 1) list the recipes of this search (restarting the browser once if it died)
+            res = None
+            for attempt in (1, 2):
                 try:
-                    el = brw.find_element(By.CSS_SELECTOR, sel)
-                    img_url = el.get_attribute('content') if sel.startswith('meta') else el.get_attribute('src')
-                    if img_url: break
-                except Exception:
-                    continue
-            if img_url:
-                try:
-                    local_img_path = imgToFile(outputdir, recipeID, img_url)
-                    # point the main recipe image to the local copy (recipes/ -> ../images/)
-                    for main_img in brw.find_elements(By.CSS_SELECTOR, 'img.recipe-card__image'):
-                        brw.execute_script("arguments[0].setAttribute('srcset', ''); arguments[0].setAttribute('src', arguments[1]);", main_img, local_img_path)
+                    res = fetchCategory(brw, cat, url, sort_info, sort_param)
+                    break
                 except Exception as e:
-                    print('[CD] Immagine non salvata per {}: {}'.format(recipeID, str(e).split('\n')[0]))
-            else:
-                print('[CD] Nessuna immagine trovata per {}'.format(recipeID))
-            # extracting JSON info (before scripts are removed)
-            recipe = recipeToJSON(brw, recipeID)
-            # removing scripts so the saved page does not re-render / redirect when opened offline
-            for sc in brw.find_elements(By.TAG_NAME, 'script'):
-                _safe(lambda: brw.execute_script("arguments[0].parentNode.removeChild(arguments[0]);", sc))
-            # saving the file
-            recipeToFile(brw, '{}recipes/{}.html'.format(outputdir, recipeID))
-            # saving JSON file, if needed
-            if separate_json:
-                print('[CD] Writing recipe to JSON file')
-                with open('{}recipes/{}.json'.format(outputdir, recipeID), 'w', encoding='utf-8') as outfile: json.dump(recipe, outfile, ensure_ascii=False)
-            else:
-                recipeData.append(recipe)
-            # printing information
-            c += 1
-            if c % 10 == 0: print('Dumped recipes: {}/{}'.format(c, len(recipesURLs)))
-        except Exception as e:
-            print('[CD] Errore su {}: {}'.format(recipeURL, str(e).split('\n')[0]))
-        # pause before the next recipe page (also after an error)
-        time.sleep(DOWNLOAD_DELAY)
+                    if attempt == 1 and isSessionError(e) and restarts < MAX_RESTARTS:
+                        restarts += 1
+                        print('[CD] Il browser non risponde ({}): lo riavvio (riavvio {}/{})'.format(str(e).split('\n')[0][:80], restarts, MAX_RESTARTS))
+                        brw = restartBrowser(brw, webdriverfile, locale)
+                        continue
+                    print('[CD] Errore nella categoria {}: {}'.format(label, str(e).split('\n')[0]))
+                    break
+            if not res: continue
+            total, urls, sort_info = res
+            if not total:
+                print('[CD] {}: nessun risultato, salto'.format(label))
+                continue
+            if total > SEARCH_LIMIT and len(urls) < total:
+                incomplete.append((label, total, len(urls)))
+            new = []
+            for u in urls:
+                if u not in seen:
+                    seen.add(u); new.append(u)
+            print('[CD] {}: {} ricette nuove (le altre sono gia\' comparse in altre categorie)'.format(label, len(new)))
 
-    # save JSON file, if needed
-    if not separate_json:
-        print('[CD] Writing recipes to JSON file')
-        with open('{}data.json'.format(outputdir), 'w', encoding='utf-8') as outfile: json.dump(recipeData, outfile, ensure_ascii=False)
+            # 2) download the recipes
+            for recipeURL in new:
+                if max_recipes and (done + skipped) >= max_recipes:
+                    stop = True; break
+                recipeID = urlparse(recipeURL).path.rstrip('/').split('/')[-1]
+                if os.path.exists('{}recipes/{}.json'.format(outputdir, recipeID)) and os.path.exists('{}recipes/{}.html'.format(outputdir, recipeID)):
+                    skipped += 1
+                    continue
+                for attempt in (1, 2):
+                    try:
+                        downloadRecipe(brw, recipeURL, outputdir)
+                        done += 1
+                        consecutive_errors = 0
+                        if done % 10 == 0: print('[CD] Scaricate {} ricette (gia\' presenti: {}, errori: {}, riavvii: {})'.format(done, skipped, errors, restarts))
+                        break
+                    except Exception as e:
+                        if attempt == 1 and isSessionError(e) and restarts < MAX_RESTARTS:
+                            restarts += 1
+                            print('[CD] Il browser non risponde ({}): lo riavvio (riavvio {}/{})'.format(str(e).split('\n')[0][:80], restarts, MAX_RESTARTS))
+                            try:
+                                brw = restartBrowser(brw, webdriverfile, locale)
+                            except Exception as e2:
+                                print('[CD] Impossibile riavviare il browser: {}'.format(str(e2).split('\n')[0]))
+                                stop = True
+                                break
+                            continue  # retry the same recipe with the new browser
+                        errors += 1
+                        consecutive_errors += 1
+                        print('[CD] Errore su {}: {}'.format(recipeURL, str(e).split('\n')[0]))
+                        break
+                if consecutive_errors >= MAX_CONSECUTIVE_ERRORS:
+                    print('[CD] {} errori di fila: mi fermo per sicurezza (sessione scaduta o blocco?)'.format(consecutive_errors))
+                    stop = True
+                if stop: break
+                # pause before the next recipe page (also after an error)
+                time.sleep(DOWNLOAD_DELAY)
+            # the saved ones are always usable: refresh the index after every category
+            buildIndex(outputdir, loadSavedRecipes(outputdir))
+    except KeyboardInterrupt:
+        print('\n[CD] Interrotto: salvo quello che c\'e\' gia\'...')
+    except Exception as e:
+        print('\n[CD] Errore imprevisto: {}'.format(str(e).split('\n')[0]))
+    finally:
+        keepAwake(False)
+        recipes = loadSavedRecipes(outputdir)
+        buildIndex(outputdir, recipes)
+        if not separate_json:
+            with open('{}data.json'.format(outputdir), 'w', encoding='utf-8') as outfile:
+                json.dump(recipes, outfile, ensure_ascii=False)
+        print('[CD] Ricette salvate in totale: {} (nuove: {}, gia\' presenti: {}, errori: {}, riavvii del browser: {})'.format(len(recipes), done, skipped, errors, restarts))
+        if incomplete:
+            print('[CD] ATTENZIONE: queste categorie risultano incomplete (ricette raggiunte / risultati dichiarati):')
+            for label, total, got in incomplete:
+                print('[CD]    {}: {}/{}'.format(label, got, total))
+        if stop and not max_recipes:
+            print('[CD] Per riprendere rilancia lo script con la stessa cartella: le ricette gia\' scaricate vengono saltate.')
 
-    # logging out
-    logoutURL = 'https://cookidoo.{}/profile/logout'.format(locale)
-    brw.get(logoutURL)
-    time.sleep(PAGELOAD_TO)
-
+    # logging out (the profile is kept, so a later run may still be logged in: leave it to the user)
     # closing session
     print('[CD] Closing session\n[CD] Goodbye!')
-    brw.close()
+    _safe(lambda: brw.quit())
 
 if  __name__ =='__main__':
     parser = argparse.ArgumentParser(description='Dump Cookidoo recipes from a valid account')
     parser.add_argument('webdriverfile', type=str, help='the path to the Chrome WebDriver file')
     parser.add_argument('outputdir', type=str, help='the output directory')
-    parser.add_argument('-s', '--separate-json', action='store_true', help='Create a separate JSON file for each recipe; otherwise, a single data file will be generated')
+    parser.add_argument('-s', '--separate-json', action='store_true', help='Do not create the single data.json file (each recipe always has its own json in recipes/)')
     parser.add_argument('-m', '--max', type=int, default=None, help='Download at most this many recipes (useful for tests)')
+    parser.add_argument('--sort-param', type=str, default=None, help='Name of the sort parameter in the search URL (normally detected automatically)')
+    parser.add_argument('--single', action='store_true', help='Use only the search you set up (max 1000 results) instead of splitting by category')
     args = parser.parse_args()
-    run(args.webdriverfile, args.outputdir, args.separate_json, args.max)
+    run(args.webdriverfile, args.outputdir, args.separate_json, args.max, args.single, args.sort_param)
