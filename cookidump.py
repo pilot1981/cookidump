@@ -84,8 +84,16 @@ def imgToFile(outputdir, recipeID, img_url):
     img_path = '{}images/{}.jpg'.format(outputdir, recipeID)
     path = pathlib.Path(img_path)
     path.parent.mkdir(parents=True, exist_ok=True)
-    urlretrieve(img_url, img_path)
-    return '../images/{}.jpg'.format(recipeID)
+    last = None
+    for attempt in range(3):
+        try:
+            urlretrieve(img_url, img_path)
+            return '../images/{}.jpg'.format(recipeID)
+        except Exception as e:
+            last = e
+            _safe(lambda: path.unlink())
+            time.sleep(2)
+    raise last
 
 def recipeToFile(browser, filename):
     """Gets html of the recipe and saves in html file"""
@@ -319,11 +327,11 @@ def downloadRecipe(brw, recipeURL, outputdir):
             for main_img in brw.find_elements(By.CSS_SELECTOR, 'img.recipe-card__image'):
                 brw.execute_script("arguments[0].setAttribute('srcset', ''); arguments[0].setAttribute('src', arguments[1]);", main_img, local_img_path)
         except Exception as e:
-            print('[CD] Immagine non salvata per {}: {}'.format(recipeID, str(e).split('\n')[0]))
-    else:
-        print('[CD] Nessuna immagine trovata per {}'.format(recipeID))
+            raise RuntimeError('immagine non scaricata ({}): la ricetta verra\' riprovata al prossimo avvio'.format(str(e).split('\n')[0]))
     # extracting JSON info (before scripts are removed)
     recipe = recipeToJSON(brw, recipeID)
+    if not img_url:
+        recipe['no_image'] = True
     # removing scripts so the saved page does not re-render / redirect when opened offline
     for sc in brw.find_elements(By.TAG_NAME, 'script'):
         _safe(lambda: brw.execute_script("arguments[0].parentNode.removeChild(arguments[0]);", sc))
@@ -332,6 +340,15 @@ def downloadRecipe(brw, recipeURL, outputdir):
     with open('{}recipes/{}.json'.format(outputdir, recipeID), 'w', encoding='utf-8') as outfile:
         json.dump(recipe, outfile, ensure_ascii=False)
     return recipe
+
+def isDone(outputdir, recipeID):
+    """A recipe is complete when its html and json exist and so does its image (or it has none)"""
+    j = '{}recipes/{}.json'.format(outputdir, recipeID)
+    if not (os.path.exists(j) and os.path.exists('{}recipes/{}.html'.format(outputdir, recipeID))):
+        return False
+    if os.path.exists('{}images/{}.jpg'.format(outputdir, recipeID)):
+        return True
+    return bool(_safe(lambda: json.load(open(j, encoding='utf-8')).get('no_image'), False))
 
 def loadSavedRecipes(outputdir):
     """Reads back all the recipe json files already saved"""
@@ -366,7 +383,7 @@ li span{{display:flex;flex-direction:column}}small{{opacity:.7}}</style></head><
 </body></html>""".format(n=len(rows), rows='\n'.join(rows))
     with io.open('{}index.html'.format(outputdir), 'w', encoding='utf-8') as f: f.write(page)
 
-def run(webdriverfile, outputdir, separate_json, max_recipes=None, single=False, sort_param=None):
+def run(webdriverfile, outputdir, separate_json, max_recipes=None, single=False, sort_param=None, general_only=False):
     """Scraps all recipes and stores them in html"""
     print('[CD] Welcome to cookidump, starting things off...')
     # fixing the outputdir parameter, if needed
@@ -399,7 +416,10 @@ def run(webdriverfile, outputdir, separate_json, max_recipes=None, single=False,
 
     # one search per category: a single search shows at most 1000 results
     user_categories = parse_qs(urlparse(searchURL).query).get('categories')
-    if single or user_categories:
+    if general_only:
+        searches = []
+        print('[CD] Salto le categorie: solo ricerca generale')
+    elif single or user_categories:
         searches = [(None, searchURL)]
         print('[CD] Ricerca unica (limite di {} risultati)'.format(SEARCH_LIMIT))
     else:
@@ -408,81 +428,100 @@ def run(webdriverfile, outputdir, separate_json, max_recipes=None, single=False,
         searches = [(c, setQueryParam(searchURL, categories=c, page=None)) for c in cats]
 
     seen = set()
-    done = skipped = errors = restarts = 0
-    consecutive_errors = 0
+    st = {'done': 0, 'skipped': 0, 'errors': 0, 'restarts': 0, 'consec': 0, 'stop': False}
     incomplete = []
     sort_info = None
-    stop = False
-    try:
-        for cat, url in searches:
-            if stop: break
-            label = cat or 'ricerca'
 
-            # 1) list the recipes of this search (restarting the browser once if it died)
-            res = None
+    def restart(e):
+        """Restarts the browser after a crash; returns False if it is not possible"""
+        nonlocal brw
+        st['restarts'] += 1
+        print('[CD] Il browser non risponde ({}): lo riavvio (riavvio {}/{})'.format(str(e).split('\n')[0][:80], st['restarts'], MAX_RESTARTS))
+        try:
+            brw = restartBrowser(brw, webdriverfile, locale)
+            return True
+        except Exception as e2:
+            print('[CD] Impossibile riavviare il browser: {}'.format(str(e2).split('\n')[0]))
+            st['stop'] = True
+            return False
+
+    def listSearch(label, cat, url):
+        """Lists the recipes of one search; returns (total, urls) or None"""
+        nonlocal sort_info
+        for attempt in (1, 2):
+            try:
+                total, urls, sort_info = fetchCategory(brw, cat, url, sort_info, sort_param)
+                return total, urls
+            except Exception as e:
+                if attempt == 1 and isSessionError(e) and st['restarts'] < MAX_RESTARTS and restart(e):
+                    continue
+                print('[CD] Errore nella ricerca {}: {}'.format(label, str(e).split('\n')[0]))
+                return None
+
+    def processRecipes(new):
+        """Downloads the recipes that are not saved yet"""
+        for recipeURL in new:
+            if max_recipes and (st['done'] + st['skipped']) >= max_recipes:
+                st['stop'] = True; break
+            recipeID = urlparse(recipeURL).path.rstrip('/').split('/')[-1]
+            if isDone(outputdir, recipeID):
+                st['skipped'] += 1
+                continue
             for attempt in (1, 2):
                 try:
-                    res = fetchCategory(brw, cat, url, sort_info, sort_param)
+                    downloadRecipe(brw, recipeURL, outputdir)
+                    st['done'] += 1
+                    st['consec'] = 0
+                    if st['done'] % 10 == 0: print('[CD] Scaricate {} ricette (gia\' presenti: {}, errori: {}, riavvii: {})'.format(st['done'], st['skipped'], st['errors'], st['restarts']))
                     break
                 except Exception as e:
-                    if attempt == 1 and isSessionError(e) and restarts < MAX_RESTARTS:
-                        restarts += 1
-                        print('[CD] Il browser non risponde ({}): lo riavvio (riavvio {}/{})'.format(str(e).split('\n')[0][:80], restarts, MAX_RESTARTS))
-                        brw = restartBrowser(brw, webdriverfile, locale)
-                        continue
-                    print('[CD] Errore nella categoria {}: {}'.format(label, str(e).split('\n')[0]))
+                    if attempt == 1 and isSessionError(e) and st['restarts'] < MAX_RESTARTS:
+                        if restart(e): continue  # retry the same recipe with the new browser
+                        break
+                    st['errors'] += 1
+                    st['consec'] += 1
+                    print('[CD] Errore su {}: {}'.format(recipeURL, str(e).split('\n')[0]))
                     break
+            if st['consec'] >= MAX_CONSECUTIVE_ERRORS:
+                print('[CD] {} errori di fila: mi fermo per sicurezza (sessione scaduta o blocco?)'.format(st['consec']))
+                st['stop'] = True
+            if st['stop']: break
+            # pause before the next recipe page (also after an error)
+            time.sleep(DOWNLOAD_DELAY)
+
+    declared_total = None
+    try:
+        # 1) one search per category
+        for cat, url in searches:
+            if st['stop']: break
+            label = cat or 'ricerca'
+            res = listSearch(label, cat, url)
             if not res: continue
-            total, urls, sort_info = res
+            total, urls = res
             if not total:
                 print('[CD] {}: nessun risultato, salto'.format(label))
                 continue
             if total > SEARCH_LIMIT and len(urls) < total:
                 incomplete.append((label, total, len(urls)))
-            new = []
-            for u in urls:
-                if u not in seen:
-                    seen.add(u); new.append(u)
+            new = [u for u in urls if u not in seen]
+            seen.update(new)
             print('[CD] {}: {} ricette nuove (le altre sono gia\' comparse in altre categorie)'.format(label, len(new)))
-
-            # 2) download the recipes
-            for recipeURL in new:
-                if max_recipes and (done + skipped) >= max_recipes:
-                    stop = True; break
-                recipeID = urlparse(recipeURL).path.rstrip('/').split('/')[-1]
-                if os.path.exists('{}recipes/{}.json'.format(outputdir, recipeID)) and os.path.exists('{}recipes/{}.html'.format(outputdir, recipeID)):
-                    skipped += 1
-                    continue
-                for attempt in (1, 2):
-                    try:
-                        downloadRecipe(brw, recipeURL, outputdir)
-                        done += 1
-                        consecutive_errors = 0
-                        if done % 10 == 0: print('[CD] Scaricate {} ricette (gia\' presenti: {}, errori: {}, riavvii: {})'.format(done, skipped, errors, restarts))
-                        break
-                    except Exception as e:
-                        if attempt == 1 and isSessionError(e) and restarts < MAX_RESTARTS:
-                            restarts += 1
-                            print('[CD] Il browser non risponde ({}): lo riavvio (riavvio {}/{})'.format(str(e).split('\n')[0][:80], restarts, MAX_RESTARTS))
-                            try:
-                                brw = restartBrowser(brw, webdriverfile, locale)
-                            except Exception as e2:
-                                print('[CD] Impossibile riavviare il browser: {}'.format(str(e2).split('\n')[0]))
-                                stop = True
-                                break
-                            continue  # retry the same recipe with the new browser
-                        errors += 1
-                        consecutive_errors += 1
-                        print('[CD] Errore su {}: {}'.format(recipeURL, str(e).split('\n')[0]))
-                        break
-                if consecutive_errors >= MAX_CONSECUTIVE_ERRORS:
-                    print('[CD] {} errori di fila: mi fermo per sicurezza (sessione scaduta o blocco?)'.format(consecutive_errors))
-                    stop = True
-                if stop: break
-                # pause before the next recipe page (also after an error)
-                time.sleep(DOWNLOAD_DELAY)
+            processRecipes(new)
             # the saved ones are always usable: refresh the index after every category
             buildIndex(outputdir, loadSavedRecipes(outputdir))
+
+        # 2) general search without category: finds the recipes that belong to no category
+        #    (and the ones that single category searches could not reach)
+        if not st['stop'] and not (single or user_categories) and not max_recipes:
+            print('[CD] Ricerca generale (senza categoria) con tutti gli ordinamenti, per le ricette rimaste fuori')
+            generalURL = setQueryParam(searchURL, categories=None, page=None)
+            res = listSearch('ricerca generale', 'ricerca generale', generalURL)
+            if res:
+                declared_total, urls = res
+                new = [u for u in urls if u not in seen and not isDone(outputdir, urlparse(u).path.rstrip('/').split('/')[-1])]
+                seen.update(new)
+                print('[CD] Ricerca generale: {} ricette non ancora salvate'.format(len(new)))
+                processRecipes(new)
     except KeyboardInterrupt:
         print('\n[CD] Interrotto: salvo quello che c\'e\' gia\'...')
     except Exception as e:
@@ -494,12 +533,14 @@ def run(webdriverfile, outputdir, separate_json, max_recipes=None, single=False,
         if not separate_json:
             with open('{}data.json'.format(outputdir), 'w', encoding='utf-8') as outfile:
                 json.dump(recipes, outfile, ensure_ascii=False)
-        print('[CD] Ricette salvate in totale: {} (nuove: {}, gia\' presenti: {}, errori: {}, riavvii del browser: {})'.format(len(recipes), done, skipped, errors, restarts))
+        print('[CD] Ricette salvate in totale: {} (nuove: {}, gia\' presenti: {}, errori: {}, riavvii del browser: {})'.format(len(recipes), st['done'], st['skipped'], st['errors'], st['restarts']))
+        if declared_total:
+            print('[CD] Ricette dichiarate dalla ricerca generale: {} -> mancanti: {}'.format(declared_total, max(0, declared_total - len(recipes))))
         if incomplete:
-            print('[CD] ATTENZIONE: queste categorie risultano incomplete (ricette raggiunte / risultati dichiarati):')
+            print('[CD] Categorie che una ricerca per categoria non riesce a completare (ricette raggiunte / dichiarate):')
             for label, total, got in incomplete:
                 print('[CD]    {}: {}/{}'.format(label, got, total))
-        if stop and not max_recipes:
+        if st['stop'] and not max_recipes:
             print('[CD] Per riprendere rilancia lo script con la stessa cartella: le ricette gia\' scaricate vengono saltate.')
 
     # logging out (the profile is kept, so a later run may still be logged in: leave it to the user)
@@ -514,6 +555,7 @@ if  __name__ =='__main__':
     parser.add_argument('-s', '--separate-json', action='store_true', help='Do not create the single data.json file (each recipe always has its own json in recipes/)')
     parser.add_argument('-m', '--max', type=int, default=None, help='Download at most this many recipes (useful for tests)')
     parser.add_argument('--sort-param', type=str, default=None, help='Name of the sort parameter in the search URL (normally detected automatically)')
+    parser.add_argument('--general-only', action='store_true', help='Skip the category searches and only run the final general search (to find the recipes still missing)')
     parser.add_argument('--single', action='store_true', help='Use only the search you set up (max 1000 results) instead of splitting by category')
     args = parser.parse_args()
-    run(args.webdriverfile, args.outputdir, args.separate_json, args.max, args.single, args.sort_param)
+    run(args.webdriverfile, args.outputdir, args.separate_json, args.max, args.single, args.sort_param, args.general_only)
