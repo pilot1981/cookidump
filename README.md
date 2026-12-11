@@ -1,6 +1,6 @@
 # cookidump
 
-Easily dump cookidoo recipes from the official website
+Easily dump cookidoo recipes from the official website: there are more than 10000 recipes on cookidoo.it web site and there are many other recipes in world wide cookidoo web sites.
 
 ### Description ###
 
