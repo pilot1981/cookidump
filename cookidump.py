@@ -281,38 +281,48 @@ def completeWithSorts(brw, url, urls, total, sort):
         found += [u for u in dict.fromkeys(more) if u not in known]
     return found
 
+FILTER_SEL = "input[type=checkbox], input[type=radio], [role=checkbox], [role=radio], [role=option], [role=switch]"
+FILTER_ROOT = "(document.querySelector('[data-cy=core-modal-container]') || document.querySelector('[role=dialog]') || document)"
+
 def discoverFilterOptions(brw, url, group, max_options=40):
     """Opens a filter group (e.g. 'portions', 'time') of the search page, clicks each option and reads
     how it appears in the URL. Returns [(label, {param: value, ...}), ...]"""
-    OPEN = "arguments[0].click();"
     LIST_JS = """
-        var root = document.querySelector('[data-cy="core-modal-container"]') || document;
-        return Array.from(root.querySelectorAll('input[type=checkbox], input[type=radio]')).map(function(i) {
-            var lab = i.closest('label') || (i.id ? document.querySelector('label[for="' + i.id + '"]') : null);
-            return (lab ? lab.textContent : (i.value || '')).replace(/\\s+/g, ' ').trim();
-        });"""
+        var root = %s;
+        return Array.from(root.querySelectorAll('%s')).filter(function(e) { return e.name !== 'sort-by'; }).map(function(el) {
+            var lab = el.closest('label') || (el.id ? document.querySelector('label[for="' + el.id + '"]') : null);
+            var t = lab ? lab.textContent : (el.textContent || el.getAttribute('aria-label') || el.value || '');
+            return t.replace(/\\s+/g, ' ').trim();
+        });""" % (FILTER_ROOT, FILTER_SEL)
     CLICK_JS = """
-        var root = document.querySelector('[data-cy="core-modal-container"]') || document;
-        var el = root.querySelectorAll('input[type=checkbox], input[type=radio]')[arguments[0]];
-        if (el) el.click();"""
+        var els = Array.from(%s.querySelectorAll('%s')).filter(function(e) { return e.name !== 'sort-by'; });
+        if (els[arguments[0]]) els[arguments[0]].click();""" % (FILTER_ROOT, FILTER_SEL)
     APPLY_JS = """
-        var root = document.querySelector('[data-cy="core-modal-container"]') || document;
-        var b = Array.from(root.querySelectorAll('button')).find(function(x) {
-            return /applica|mostra|risultat|conferma|filtra/i.test(x.textContent || '');
+        var b = Array.from(%s.querySelectorAll('button')).find(function(x) {
+            return /applica|mostra|risultat|conferma|filtra|salva/i.test(x.textContent || '');
         });
-        if (b) { b.click(); return true; } return false;"""
+        if (b) { b.click(); return true; } return false;""" % FILTER_ROOT
+    HTML_JS = "return %s.outerHTML;" % FILTER_ROOT
 
     def openGroup():
         brw.get(url)
         time.sleep(PAGELOAD_TO)
         btn = brw.find_element(By.CSS_SELECTOR, '[data-cy="button-open-filter-group"][data-cy-group="{}"]'.format(group))
-        brw.execute_script(OPEN, btn)
+        brw.execute_script("arguments[0].click();", btn)
         time.sleep(2)
 
     openGroup()
     base_url = brw.current_url
     base = parse_qs(urlparse(base_url).query)
     labels = brw.execute_script(LIST_JS)[:max_options]
+    print('[CD]   filtro "{}": trovati {} elementi selezionabili nella finestra'.format(group, len(labels)))
+    if not labels:
+        # nothing recognised: save the HTML of the window so that the selectors can be fixed
+        fname = 'debug_filtro_{}.html'.format(group)
+        with io.open(fname, 'w', encoding='utf-8') as f:
+            f.write(_safe(lambda: brw.execute_script(HTML_JS), '') or brw.page_source)
+        print('[CD]   non riconosco le opzioni: ho salvato la finestra in {}'.format(os.path.abspath(fname)))
+        return []
     options = []
     for idx, label in enumerate(labels):
         try:
@@ -326,6 +336,8 @@ def discoverFilterOptions(brw, url, group, max_options=40):
             diff = {k: v for k, v in after.items() if base.get(k) != v and k not in ('page', 'sortby')}
             if diff:
                 options.append((label or str(idx), diff))
+            elif idx < 3:
+                print('[CD]   filtro "{}": cliccando "{}" l\'URL non cambia'.format(group, label))
         except Exception as e:
             if isSessionError(e): raise
     return options
