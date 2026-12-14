@@ -83,6 +83,8 @@ example: python.exe .\cookidump.py .\chromedriver.exe .\test\
 
 and then answer to questions in the cli, chromedriver open browser, follow instruction of login and interact in the cli answering to all questions arrive!
 
+Use this script many times to download every recipes! Launche again until you don't have all recipes!
+
 where:
 * `webdriverfile` identifies the path to the downloaded [Chrome WebDriver](https://sites.google.com/chromium.org/driver/) (for instance, `chromedriver.exe` for Windows hosts, `./chromedriver` for Linux and macOS hosts); modify environment variable PATH or other to be sure to oepn ChromeDriver executable!
 * `outputdir` identifies the path of the output directory (will be created, if not already existent)
