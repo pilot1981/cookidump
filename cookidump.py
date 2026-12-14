@@ -166,7 +166,7 @@ def setQueryParam(url, **params):
     q = parse_qs(parts.query, keep_blank_values=True)
     for k, v in params.items():
         if v is None: q.pop(k, None)
-        else: q[k] = [v]
+        else: q[k] = v if isinstance(v, list) else [v]
     return urlunparse(parts._replace(query=urlencode(q, doseq=True, safe=',')))
 
 def readTotal(brw, wait=12):
@@ -281,6 +281,55 @@ def completeWithSorts(brw, url, urls, total, sort):
         found += [u for u in dict.fromkeys(more) if u not in known]
     return found
 
+def discoverFilterOptions(brw, url, group, max_options=40):
+    """Opens a filter group (e.g. 'portions', 'time') of the search page, clicks each option and reads
+    how it appears in the URL. Returns [(label, {param: value, ...}), ...]"""
+    OPEN = "arguments[0].click();"
+    LIST_JS = """
+        var root = document.querySelector('[data-cy="core-modal-container"]') || document;
+        return Array.from(root.querySelectorAll('input[type=checkbox], input[type=radio]')).map(function(i) {
+            var lab = i.closest('label') || (i.id ? document.querySelector('label[for="' + i.id + '"]') : null);
+            return (lab ? lab.textContent : (i.value || '')).replace(/\\s+/g, ' ').trim();
+        });"""
+    CLICK_JS = """
+        var root = document.querySelector('[data-cy="core-modal-container"]') || document;
+        var el = root.querySelectorAll('input[type=checkbox], input[type=radio]')[arguments[0]];
+        if (el) el.click();"""
+    APPLY_JS = """
+        var root = document.querySelector('[data-cy="core-modal-container"]') || document;
+        var b = Array.from(root.querySelectorAll('button')).find(function(x) {
+            return /applica|mostra|risultat|conferma|filtra/i.test(x.textContent || '');
+        });
+        if (b) { b.click(); return true; } return false;"""
+
+    def openGroup():
+        brw.get(url)
+        time.sleep(PAGELOAD_TO)
+        btn = brw.find_element(By.CSS_SELECTOR, '[data-cy="button-open-filter-group"][data-cy-group="{}"]'.format(group))
+        brw.execute_script(OPEN, btn)
+        time.sleep(2)
+
+    openGroup()
+    base_url = brw.current_url
+    base = parse_qs(urlparse(base_url).query)
+    labels = brw.execute_script(LIST_JS)[:max_options]
+    options = []
+    for idx, label in enumerate(labels):
+        try:
+            if idx > 0: openGroup()
+            brw.execute_script(CLICK_JS, idx)
+            time.sleep(2)
+            if brw.current_url == base_url:
+                brw.execute_script(APPLY_JS)
+                time.sleep(3)
+            after = parse_qs(urlparse(brw.current_url).query)
+            diff = {k: v for k, v in after.items() if base.get(k) != v and k not in ('page', 'sortby')}
+            if diff:
+                options.append((label or str(idx), diff))
+        except Exception as e:
+            if isSessionError(e): raise
+    return options
+
 def fetchCategory(brw, cat, url, sort_info, sort_param):
     """Opens one search and returns (declared total, recipe urls, sort_info)"""
     if cat:
@@ -383,7 +432,7 @@ li span{{display:flex;flex-direction:column}}small{{opacity:.7}}</style></head><
 </body></html>""".format(n=len(rows), rows='\n'.join(rows))
     with io.open('{}index.html'.format(outputdir), 'w', encoding='utf-8') as f: f.write(page)
 
-def run(webdriverfile, outputdir, separate_json, max_recipes=None, single=False, sort_param=None, general_only=False):
+def run(webdriverfile, outputdir, separate_json, max_recipes=None, single=False, sort_param=None, general_only=False, filters_only=False):
     """Scraps all recipes and stores them in html"""
     print('[CD] Welcome to cookidump, starting things off...')
     # fixing the outputdir parameter, if needed
@@ -416,7 +465,7 @@ def run(webdriverfile, outputdir, separate_json, max_recipes=None, single=False,
 
     # one search per category: a single search shows at most 1000 results
     user_categories = parse_qs(urlparse(searchURL).query).get('categories')
-    if general_only:
+    if general_only or filters_only:
         searches = []
         print('[CD] Salto le categorie: solo ricerca generale')
     elif single or user_categories:
@@ -510,11 +559,13 @@ def run(webdriverfile, outputdir, separate_json, max_recipes=None, single=False,
             # the saved ones are always usable: refresh the index after every category
             buildIndex(outputdir, loadSavedRecipes(outputdir))
 
+        generalURL = setQueryParam(searchURL, categories=None, page=None)
+        full_run = not st['stop'] and not (single or user_categories) and not max_recipes
+
         # 2) general search without category: finds the recipes that belong to no category
         #    (and the ones that single category searches could not reach)
-        if not st['stop'] and not (single or user_categories) and not max_recipes:
+        if full_run and not filters_only:
             print('[CD] Ricerca generale (senza categoria) con tutti gli ordinamenti, per le ricette rimaste fuori')
-            generalURL = setQueryParam(searchURL, categories=None, page=None)
             res = listSearch('ricerca generale', 'ricerca generale', generalURL)
             if res:
                 declared_total, urls = res
@@ -522,6 +573,40 @@ def run(webdriverfile, outputdir, separate_json, max_recipes=None, single=False,
                 seen.update(new)
                 print('[CD] Ricerca generale: {} ricette non ancora salvate'.format(len(new)))
                 processRecipes(new)
+
+        # 3) if recipes are still missing: split the general search by filters (portions, time, ...)
+        if full_run:
+            def countSaved():
+                return len(list(pathlib.Path('{}recipes'.format(outputdir)).glob('*.json')))
+            if filters_only:
+                _safe(lambda: brw.get(generalURL)); time.sleep(PAGELOAD_TO)
+                declared_total = readTotal(brw)
+            if declared_total and countSaved() < declared_total:
+                print('[CD] Mancano ancora {} ricette: suddivido la ricerca con i filtri'.format(declared_total - countSaved()))
+                for group in ('portions', 'time', 'additional'):
+                    if st['stop'] or countSaved() >= declared_total: break
+                    options = None
+                    for attempt in (1, 2):
+                        try:
+                            options = discoverFilterOptions(brw, generalURL, group)
+                            break
+                        except Exception as e:
+                            if attempt == 1 and isSessionError(e) and st['restarts'] < MAX_RESTARTS and restart(e): continue
+                            print('[CD] Filtro "{}": non riesco a leggerlo ({})'.format(group, str(e).split('\n')[0][:80]))
+                            break
+                    if not options:
+                        print('[CD] Filtro "{}": nessuna opzione utilizzabile, salto'.format(group))
+                        continue
+                    print('[CD] Filtro "{}": {} opzioni ({})'.format(group, len(options), ', '.join(l for l, _ in options)))
+                    for label, params in options:
+                        if st['stop'] or countSaved() >= declared_total: break
+                        name = '{}: {}'.format(group, label)
+                        res = listSearch(name, name, setQueryParam(generalURL, **params))
+                        if not res or not res[0]: continue
+                        new = [u for u in res[1] if u not in seen and not isDone(outputdir, urlparse(u).path.rstrip('/').split('/')[-1])]
+                        seen.update(new)
+                        print('[CD] {}: {} ricette non ancora salvate'.format(name, len(new)))
+                        processRecipes(new)
     except KeyboardInterrupt:
         print('\n[CD] Interrotto: salvo quello che c\'e\' gia\'...')
     except Exception as e:
@@ -556,6 +641,7 @@ if  __name__ =='__main__':
     parser.add_argument('-m', '--max', type=int, default=None, help='Download at most this many recipes (useful for tests)')
     parser.add_argument('--sort-param', type=str, default=None, help='Name of the sort parameter in the search URL (normally detected automatically)')
     parser.add_argument('--general-only', action='store_true', help='Skip the category searches and only run the final general search (to find the recipes still missing)')
+    parser.add_argument('--filters-only', action='store_true', help='Only run the last step: split the general search by filters (portions, time) to find the recipes still missing')
     parser.add_argument('--single', action='store_true', help='Use only the search you set up (max 1000 results) instead of splitting by category')
     args = parser.parse_args()
-    run(args.webdriverfile, args.outputdir, args.separate_json, args.max, args.single, args.sort_param, args.general_only)
+    run(args.webdriverfile, args.outputdir, args.separate_json, args.max, args.single, args.sort_param, args.general_only, args.filters_only)
