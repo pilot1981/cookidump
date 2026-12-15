@@ -304,17 +304,33 @@ def discoverFilterOptions(brw, url, group, max_options=40):
         if (b) { b.click(); return true; } return false;""" % FILTER_ROOT
     HTML_JS = "return %s.outerHTML;" % FILTER_ROOT
 
-    def openGroup():
+    def openGroup(native=False):
+        """Opens the filter window and waits for its options to appear (they load after the window opens)"""
         brw.get(url)
         time.sleep(PAGELOAD_TO)
         btn = brw.find_element(By.CSS_SELECTOR, '[data-cy="button-open-filter-group"][data-cy-group="{}"]'.format(group))
-        brw.execute_script("arguments[0].click();", btn)
-        time.sleep(2)
+        if native:
+            brw.execute_script("arguments[0].scrollIntoView({block: 'center'});", btn)
+            time.sleep(1)
+            btn.click()
+        else:
+            brw.execute_script("arguments[0].click();", btn)
+        end = time.time() + 15
+        found = []
+        while time.time() < end:
+            found = brw.execute_script(LIST_JS) or []
+            if found: break
+            time.sleep(1)
+        return found
 
-    openGroup()
+    native = False
+    labels = openGroup()
+    if not labels:
+        native = True
+        labels = openGroup(native=True)   # second try with a real click
     base_url = brw.current_url
     base = parse_qs(urlparse(base_url).query)
-    labels = brw.execute_script(LIST_JS)[:max_options]
+    labels = labels[:max_options]
     print('[CD]   filtro "{}": trovati {} elementi selezionabili nella finestra'.format(group, len(labels)))
     if not labels:
         # nothing recognised: save the HTML of the window so that the selectors can be fixed
@@ -326,7 +342,7 @@ def discoverFilterOptions(brw, url, group, max_options=40):
     options = []
     for idx, label in enumerate(labels):
         try:
-            if idx > 0: openGroup()
+            if idx > 0: openGroup(native)
             brw.execute_script(CLICK_JS, idx)
             time.sleep(2)
             if brw.current_url == base_url:
